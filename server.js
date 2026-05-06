@@ -1,31 +1,33 @@
 const express = require("express");
+const fs = require("fs");
 const http = require("http");
 const cors = require("cors");
+const path = require("path");
 const { Server } = require("socket.io");
 
 const app = express();
 const server = http.createServer(app);
 
 const PORT = process.env.PORT || 3000;
-const FRONTEND_URL = process.env.FRONTEND_URL || "http://127.0.0.1:5500";
-
-const allowedOrigins = [
-  FRONTEND_URL,
-  "http://localhost:5500",
-  "http://127.0.0.1:5500",
-  "http://localhost:8080",
-  "http://127.0.0.1:8080"
-];
+const clientPath = path.join(__dirname, "..", "client");
 
 app.use(
   cors({
-    origin(origin, callback) {
-      if (!origin) return callback(null, true);
-      if (allowedOrigins.includes(origin)) return callback(null, true);
-      return callback(new Error(`CORS blocked for origin: ${origin}`));
-    }
+    origin: true
   })
 );
+
+if (fs.existsSync(clientPath)) {
+  app.use(express.static(clientPath));
+} else {
+  app.get("/", (req, res) => {
+    res.json({
+      ok: true,
+      service: "robot-battle-server",
+      message: "Socket.IO server is running."
+    });
+  });
+}
 
 app.get("/health", (req, res) => {
   res.json({ ok: true });
@@ -33,11 +35,7 @@ app.get("/health", (req, res) => {
 
 const io = new Server(server, {
   cors: {
-    origin(origin, callback) {
-      if (!origin) return callback(null, true);
-      if (allowedOrigins.includes(origin)) return callback(null, true);
-      return callback(new Error(`Socket.IO CORS blocked for origin: ${origin}`));
-    },
+    origin: true,
     methods: ["GET", "POST"]
   }
 });
@@ -108,6 +106,8 @@ const robotTypes = [
   }
 ];
 
+const defaultRobot = robotTypes.find((robot) => robot.id === "scout");
+
 const platforms = [
   { x: 0, y: 570, width: 1100, height: 50 },
 
@@ -134,29 +134,43 @@ const platforms = [
   { x: 660, y: 180, width: 140, height: 18 }
 ];
 
-const state = {
-  phase: "waiting", // waiting | selecting | playing | gameover
-  players: {},
-  bullets: [],
-  winner: null
-};
+const rooms = new Map();
 
-function robotById(id) {
-  return robotTypes.find((r) => r.id === id);
+function generateRoomId() {
+  let id;
+  do {
+    id = Math.random().toString(36).slice(2, 8).toUpperCase();
+  } while (rooms.has(id));
+  return id;
 }
 
-function getActivePlayers() {
-  return Object.values(state.players)
+function createRoom(roomId = generateRoomId()) {
+  const room = {
+    id: roomId,
+    phase: "waiting", // waiting | playing | gameover
+    players: {},
+    bullets: [],
+    winner: null,
+    createdAt: Date.now(),
+    lastActiveAt: Date.now()
+  };
+
+  rooms.set(room.id, room);
+  return room;
+}
+
+function getActivePlayers(room) {
+  return Object.values(room.players)
     .filter((p) => p.slot === 1 || p.slot === 2)
     .sort((a, b) => a.slot - b.slot);
 }
 
-function getPlayerBySlot(slot) {
-  return getActivePlayers().find((p) => p.slot === slot);
+function getPlayerBySlot(room, slot) {
+  return getActivePlayers(room).find((p) => p.slot === slot);
 }
 
-function assignSlot() {
-  const active = getActivePlayers();
+function assignSlot(room) {
+  const active = getActivePlayers(room);
   const slots = active.map((p) => p.slot);
 
   if (!slots.includes(1)) return 1;
@@ -165,11 +179,11 @@ function assignSlot() {
 }
 
 function createPlayer(socketId, slot) {
+  const robot = defaultRobot;
+
   return {
     id: socketId,
     slot,
-    selectedRobotId: null,
-    ready: false,
     isSpectator: false,
     x: slot === 1 ? 90 : 970,
     y: 400,
@@ -182,18 +196,19 @@ function createPlayer(socketId, slot) {
     dir: slot === 1 ? 1 : -1,
     onGround: false,
     cooldown: 0,
-    hp: 100,
-    maxHp: 100,
-    speed: 200,
-    jumpForce: 400,
-    bulletSpeed: 500,
-    bulletDamage: 10,
-    bulletCount: 1,
-    spread: 0,
-    bodyColor: "#00f6ff",
-    name: "Nezvolen",
-    role: "-",
-    typeId: "scout",
+    hp: robot.maxHp,
+    maxHp: robot.maxHp,
+    speed: robot.speed,
+    jumpForce: robot.jumpForce,
+    bulletSpeed: robot.bulletSpeed,
+    bulletDamage: robot.bulletDamage,
+    bulletCount: robot.bulletCount,
+    spread: robot.spread,
+    bodyColor: robot.bodyColor,
+    name: robot.name,
+    role: robot.role,
+    typeId: robot.id,
+    cooldownTime: robot.cooldown,
     input: {
       left: false,
       right: false,
@@ -204,8 +219,7 @@ function createPlayer(socketId, slot) {
 }
 
 function resetPlayerForMatch(player) {
-  const robot = robotById(player.selectedRobotId);
-  if (!robot) return;
+  const robot = defaultRobot;
 
   player.x = player.spawnX;
   player.y = player.spawnY;
@@ -215,7 +229,6 @@ function resetPlayerForMatch(player) {
   player.onGround = false;
   player.cooldown = 0;
 
-  player.selectedRobotId = robot.id;
   player.typeId = robot.id;
   player.name = robot.name;
   player.role = robot.role;
@@ -232,21 +245,10 @@ function resetPlayerForMatch(player) {
   player.cooldownTime = robot.cooldown;
 }
 
-function bothPlayersReady() {
-  const active = getActivePlayers();
-  if (active.length < 2) return false;
-  return active.every((p) => p.ready && p.selectedRobotId);
-}
-
-function startMatch() {
-  const active = getActivePlayers();
+function startMatch(room) {
+  const active = getActivePlayers(room);
   if (active.length < 2) {
-    state.phase = "waiting";
-    return;
-  }
-
-  if (!bothPlayersReady()) {
-    state.phase = "selecting";
+    room.phase = "waiting";
     return;
   }
 
@@ -254,23 +256,24 @@ function startMatch() {
     resetPlayerForMatch(player);
   }
 
-  state.bullets = [];
-  state.winner = null;
-  state.phase = "playing";
+  room.bullets = [];
+  room.winner = null;
+  room.phase = "playing";
+  room.lastActiveAt = Date.now();
 }
 
-function updatePhaseByOccupancy() {
-  const active = getActivePlayers();
+function updatePhaseByOccupancy(room) {
+  const active = getActivePlayers(room);
 
   if (active.length < 2) {
-    state.phase = "waiting";
-    state.winner = null;
-    state.bullets = [];
+    room.phase = "waiting";
+    room.winner = null;
+    room.bullets = [];
     return;
   }
 
-  if (!bothPlayersReady()) {
-    state.phase = "selecting";
+  if (room.phase === "waiting") {
+    startMatch(room);
   }
 }
 
@@ -297,7 +300,7 @@ function spawnBullet(player, angleOffset) {
   };
 }
 
-function updatePlayer(player, dt) {
+function updatePlayer(room, player, dt) {
   if (player.hp <= 0) return;
 
   player.vx = 0;
@@ -353,7 +356,7 @@ function updatePlayer(player, dt) {
     player.dir = player.slot === 1 ? 1 : -1;
 
     if (player.hp <= 0) {
-      finishGame(player.slot === 1 ? 2 : 1);
+      finishGame(room, player.slot === 1 ? 2 : 1);
       return;
     }
   }
@@ -364,37 +367,37 @@ function updatePlayer(player, dt) {
 
   if (player.input.shoot && player.cooldown <= 0) {
     if (player.bulletCount === 1) {
-      state.bullets.push(spawnBullet(player, 0));
+      room.bullets.push(spawnBullet(player, 0));
     } else {
-      state.bullets.push(spawnBullet(player, -player.spread));
-      state.bullets.push(spawnBullet(player, 0));
-      state.bullets.push(spawnBullet(player, player.spread));
+      room.bullets.push(spawnBullet(player, -player.spread));
+      room.bullets.push(spawnBullet(player, 0));
+      room.bullets.push(spawnBullet(player, player.spread));
     }
 
     player.cooldown = player.cooldownTime;
   }
 }
 
-function updateBullets(dt) {
-  for (let i = state.bullets.length - 1; i >= 0; i--) {
-    const b = state.bullets[i];
+function updateBullets(room, dt) {
+  for (let i = room.bullets.length - 1; i >= 0; i--) {
+    const b = room.bullets[i];
     b.x += b.vx * dt;
     b.y += b.vy * dt;
 
-    const owner = state.players[b.ownerId];
+    const owner = room.players[b.ownerId];
     if (!owner) {
-      state.bullets.splice(i, 1);
+      room.bullets.splice(i, 1);
       continue;
     }
 
-    const target = getActivePlayers().find((p) => p.id !== b.ownerId);
+    const target = getActivePlayers(room).find((p) => p.id !== b.ownerId);
 
     if (target && target.hp > 0 && rectsOverlap(b, target)) {
       target.hp = Math.max(0, target.hp - b.damage);
-      state.bullets.splice(i, 1);
+      room.bullets.splice(i, 1);
 
       if (target.hp <= 0) {
-        finishGame(target.slot === 1 ? 2 : 1);
+        finishGame(room, target.slot === 1 ? 2 : 1);
       }
       continue;
     }
@@ -414,16 +417,16 @@ function updateBullets(dt) {
       b.y < -40 ||
       b.y > canvas.height + 40
     ) {
-      state.bullets.splice(i, 1);
+      room.bullets.splice(i, 1);
     }
   }
 }
 
-function finishGame(winnerSlot) {
-  const winnerPlayer = getPlayerBySlot(winnerSlot);
+function finishGame(room, winnerSlot) {
+  const winnerPlayer = getPlayerBySlot(room, winnerSlot);
 
-  state.phase = "gameover";
-  state.winner = {
+  room.phase = "gameover";
+  room.winner = {
     winnerSlot,
     message: winnerPlayer
       ? `${winnerPlayer.name} ovládl arénu.`
@@ -431,13 +434,14 @@ function finishGame(winnerSlot) {
   };
 }
 
-function publicState() {
+function publicState(room) {
   return {
-    phase: state.phase,
+    roomId: room.id,
+    phase: room.phase,
     platforms,
-    bullets: state.bullets,
-    winner: state.winner,
-    players: getActivePlayers().map((p) => ({
+    bullets: room.bullets,
+    winner: room.winner,
+    players: getActivePlayers(room).map((p) => ({
       id: p.id,
       slot: p.slot,
       x: p.x,
@@ -455,54 +459,104 @@ function publicState() {
   };
 }
 
-function broadcastState() {
-  io.emit("state", publicState());
+function broadcastState(room) {
+  io.to(room.id).emit("state", publicState(room));
 }
 
-io.on("connection", (socket) => {
-  const slot = assignSlot();
+function getSocketRoom(socket) {
+  const roomId = socket.data.roomId;
+  if (!roomId) return null;
+  return rooms.get(roomId) || null;
+}
 
-  if (slot === null) {
-    state.players[socket.id] = {
-      id: socket.id,
-      isSpectator: true
-    };
-    socket.emit("spectator");
-    socket.emit("serverMessage", "Server je plný. Tahle verze je jen pro 2 aktivní hráče.");
+function leaveCurrentRoom(socket) {
+  const room = getSocketRoom(socket);
+  if (!room) return;
+
+  delete room.players[socket.id];
+  socket.leave(room.id);
+  socket.data.roomId = null;
+
+  if (Object.keys(room.players).length === 0) {
+    rooms.delete(room.id);
     return;
   }
 
-  state.players[socket.id] = createPlayer(socket.id, slot);
+  updatePhaseByOccupancy(room);
+  broadcastState(room);
+}
 
-  updatePhaseByOccupancy();
-  broadcastState();
+function joinRoom(socket, room) {
+  leaveCurrentRoom(socket);
 
-  socket.on("selectRobot", ({ robotId }) => {
-    const player = state.players[socket.id];
-    if (!player || player.isSpectator) return;
+  const slot = assignSlot(room);
+  socket.join(room.id);
+  socket.data.roomId = room.id;
+  room.lastActiveAt = Date.now();
 
-    const robot = robotById(robotId);
-    if (!robot) return;
+  if (slot === null) {
+    room.players[socket.id] = {
+      id: socket.id,
+      isSpectator: true
+    };
+    socket.emit('roomJoined', { roomId: room.id, slot: null, isSpectator: true });
+    socket.emit('spectator');
+    socket.emit('serverMessage', 'Room je plna. Sledujes hru jako spectator.');
+    broadcastState(room);
+    return;
+  }
 
-    player.selectedRobotId = robotId;
-    player.ready = true;
+  room.players[socket.id] = createPlayer(socket.id, slot);
+  socket.emit('roomJoined', { roomId: room.id, slot, isSpectator: false });
 
-    updatePhaseByOccupancy();
+  updatePhaseByOccupancy(room);
+  broadcastState(room);
+}
 
-    if (bothPlayersReady()) {
-      startMatch();
-      io.emit("serverMessage", "Oba hráči jsou připravení. Zápas začíná.");
-    } else {
-      io.emit("serverMessage", "Jeden hráč je připravený. Čeká se na druhého.");
+function findQuickPlayRoom() {
+  for (const room of rooms.values()) {
+    if (getActivePlayers(room).length < 2 && room.phase !== 'playing') {
+      return room;
     }
+  }
 
-    broadcastState();
+  return createRoom();
+}
+
+io.on('connection', (socket) => {
+  socket.emit('serverMessage', 'Pripojeno k serveru. Vytvor room nebo se pripoj k existujici.');
+
+  socket.on('createRoom', () => {
+    joinRoom(socket, createRoom());
   });
 
-  socket.on("input", (input) => {
-    const player = state.players[socket.id];
+  socket.on('quickPlay', () => {
+    joinRoom(socket, findQuickPlayRoom());
+  });
+
+  socket.on('joinRoom', ({ roomId }) => {
+    const normalizedRoomId = String(roomId || '').trim().toUpperCase();
+    const room = rooms.get(normalizedRoomId);
+
+    if (!room) {
+      socket.emit('roomError', 'Room neexistuje nebo uz skoncila.');
+      return;
+    }
+
+    joinRoom(socket, room);
+  });
+
+  socket.on('leaveRoom', () => {
+    leaveCurrentRoom(socket);
+  });
+
+  socket.on('input', (input) => {
+    const room = getSocketRoom(socket);
+    if (!room) return;
+
+    const player = room.players[socket.id];
     if (!player || player.isSpectator) return;
-    if (state.phase !== "playing") return;
+    if (room.phase !== 'playing') return;
 
     player.input.left = !!input.left;
     player.input.right = !!input.right;
@@ -510,23 +564,22 @@ io.on("connection", (socket) => {
     player.input.shoot = !!input.shoot;
   });
 
-  socket.on("requestRestart", () => {
-    const player = state.players[socket.id];
+  socket.on('requestRestart', () => {
+    const room = getSocketRoom(socket);
+    if (!room) return;
+
+    const player = room.players[socket.id];
     if (!player || player.isSpectator) return;
 
-    const active = getActivePlayers();
+    const active = getActivePlayers(room);
     if (active.length < 2) return;
-    if (!active.every((p) => p.selectedRobotId)) return;
-
-    startMatch();
-    io.emit("serverMessage", "Rematch startuje.");
-    broadcastState();
+    startMatch(room);
+    io.to(room.id).emit('serverMessage', 'Rematch startuje.');
+    broadcastState(room);
   });
 
-  socket.on("disconnect", () => {
-    delete state.players[socket.id];
-    updatePhaseByOccupancy();
-    broadcastState();
+  socket.on('disconnect', () => {
+    leaveCurrentRoom(socket);
   });
 });
 
@@ -537,18 +590,21 @@ setInterval(() => {
   const dt = Math.min((now - lastTime) / 1000, 0.033);
   lastTime = now;
 
-  if (state.phase === "playing") {
-    const active = getActivePlayers();
-    for (const player of active) {
-      updatePlayer(player, dt);
+  for (const room of rooms.values()) {
+    if (room.phase === 'playing') {
+      const active = getActivePlayers(room);
+      for (const player of active) {
+        updatePlayer(room, player, dt);
+      }
+      updateBullets(room, dt);
+      room.lastActiveAt = now;
     }
-    updateBullets(dt);
+
+    broadcastState(room);
   }
-
-  broadcastState();
 }, 1000 / 60);
-
 server.listen(PORT, "0.0.0.0", () => {
-  console.log(`Server listening on port ${PORT}`);
-  console.log(`Allowed FRONTEND_URL: ${FRONTEND_URL}`);
+  console.log(`Server listening on http://0.0.0.0:${PORT}`);
+  console.log(`Friends on the same Wi-Fi can open http://YOUR_LOCAL_IP:${PORT}`);
 });
+
